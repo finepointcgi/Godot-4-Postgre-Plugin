@@ -2,6 +2,17 @@
 #include "postgreadapter.h"
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
+// Plugin debug logging — silenced by default (was spamming every query/SQL to
+// the console). Flip PG_VERBOSE to 1 to restore it.
+#ifndef PG_LOG
+#define PG_VERBOSE 0
+#if PG_VERBOSE
+#define PG_LOG(...) UtilityFunctions::print(__VA_ARGS__)
+#else
+#define PG_LOG(...) ((void)0)
+#endif
+#endif
+
 #include <pqxx/pqxx> // For PostgreSQL interaction
 #include "connection_pool.h"
 
@@ -131,7 +142,7 @@ void PostgreAdapter::set_pool_size(int p_pool_size) {
 			connection_pool = new ConnectionPool(connection_string, pool_size);
 		}
 	} else {
-		UtilityFunctions::print("Pool size must be greater than 0.");
+		PG_LOG("Pool size must be greater than 0.");
 	}
 }
  
@@ -141,48 +152,48 @@ int PostgreAdapter::get_pool_size() const {
 
 bool PostgreAdapter::connect_to_db() {
 	if (!connection_pool) {
-		UtilityFunctions::print("Connection pool is not initialized. Set connection_string first.");
+		PG_LOG("Connection pool is not initialized. Set connection_string first.");
 		return false;
 	}
 	
-	UtilityFunctions::print("Connection pool is available with connections.");
+	PG_LOG("Connection pool is available with connections.");
 	return true;
 }
 
 void PostgreAdapter::disconnect_from_db() {
 	if (connection_pool) {
-		UtilityFunctions::print("Shutting down connection pool.");
+		PG_LOG("Shutting down connection pool.");
 		delete connection_pool;
 		connection_pool = nullptr;
 	} else {
-		UtilityFunctions::print("No connection pool to disconnect.");
+		PG_LOG("No connection pool to disconnect.");
 	}
 }
 
 Array PostgreAdapter::execute_query(const String &p_query, const Array& p_params /*= Array()*/) {
     Array result_array;
-    UtilityFunctions::print("execute_query called with query: ", p_query);
+    PG_LOG("execute_query called with query: ", p_query);
     if (!p_params.is_empty()) {
-        UtilityFunctions::print("execute_query called with params: ", p_params);
+        PG_LOG("execute_query called with params: ", p_params);
     }
 
     pqxx::connection* conn = connection_pool->acquire();
     if (!conn) {
-        UtilityFunctions::print("Failed to acquire connection from pool.");
+        PG_LOG("Failed to acquire connection from pool.");
         return result_array;
     }
 
     for (int retries = 0; retries < 2; ++retries) { // Allow one retry
-        UtilityFunctions::print("Attempting query, retry #", retries);
+        PG_LOG("Attempting query, retry #", retries);
         if (!conn || !conn->is_open()) {
-            UtilityFunctions::print("Connection not open for query, will need new connection.");
+            PG_LOG("Connection not open for query, will need new connection.");
             // Return this connection to pool and get a new one
             if (conn) {
                 connection_pool->release(conn);
             }
             conn = connection_pool->acquire();
             if (!conn) {
-                UtilityFunctions::print("Failed to acquire new connection from pool.");
+                PG_LOG("Failed to acquire new connection from pool.");
                 return result_array;
             }
         }
@@ -191,121 +202,119 @@ Array PostgreAdapter::execute_query(const String &p_query, const Array& p_params
         ERR_FAIL_COND_V_MSG(!conn->is_open(), result_array, "PostgreSQL connection is not valid or open before executing query.");
 
         try {
-            UtilityFunctions::print("Creating pqxx::work object for query...");
+            PG_LOG("Creating pqxx::work object for query...");
             pqxx::work W(*conn);
-            UtilityFunctions::print("Executing query: ", p_query);
+            PG_LOG("Executing query: ", p_query);
 
             pqxx::result R;
-            // Bind parameters using modern API
+            try {
             if (p_params.size() > 0) {
-                std::vector<std::string> params_vec;
+                // Bind via pqxx::params (the non-deprecated pqxx 8 API). The old exec_params
+                // overloads are deprecated and DON'T propagate a query error out of libpqxx —
+                // they terminate the process instead of throwing a catchable exception, which is
+                // why a bad query aborted the whole server. This path also lifts the old 5-param cap.
+                pqxx::params parameters;
                 for (int i = 0; i < p_params.size(); ++i) {
                     Variant param = p_params[i];
                     if (param.get_type() == Variant::NIL) {
-                        params_vec.push_back("");  // Handle NULL values
+                        parameters.append("");  // Handle NULL values
                     } else if (param.get_type() == Variant::INT) {
-                        params_vec.push_back(std::to_string(param.operator int64_t()));
+                        parameters.append(std::to_string(param.operator int64_t()));
                     } else if (param.get_type() == Variant::STRING) {
-                        params_vec.push_back(param.operator String().utf8().get_data());
+                        parameters.append(std::string(param.operator String().utf8().get_data()));
                     } else if (param.get_type() == Variant::FLOAT) {
-                        params_vec.push_back(std::to_string(param.operator double()));
+                        parameters.append(std::to_string(param.operator double()));
                     } else if (param.get_type() == Variant::BOOL) {
-                        params_vec.push_back(param.operator bool() ? "true" : "false");
+                        parameters.append(std::string(param.operator bool() ? "true" : "false"));
                     } else if (param.get_type() == Variant::VECTOR2) {
                         Vector2 v = param.operator Vector2();
-                        params_vec.push_back("(" + std::to_string(v.x) + "," + std::to_string(v.y) + ")");
+                        parameters.append("(" + std::to_string(v.x) + "," + std::to_string(v.y) + ")");
                     } else if (param.get_type() == Variant::VECTOR3) {
                         Vector3 v = param.operator Vector3();
-                        params_vec.push_back("(" + std::to_string(v.x) + "," + std::to_string(v.y) + "," + std::to_string(v.z) + ")");
+                        parameters.append("(" + std::to_string(v.x) + "," + std::to_string(v.y) + "," + std::to_string(v.z) + ")");
                     } else {
-                        UtilityFunctions::print("Unsupported parameter type: ", param.get_type());
+                        PG_LOG("Unsupported parameter type: ", param.get_type());
                         connection_pool->release(conn);
                         return result_array;
                     }
                 }
-                
-                // Use exec_params for parameter binding
-                if (params_vec.size() == 1) {
-                    R = W.exec_params(p_query.utf8().get_data(), params_vec[0]);
-                } else if (params_vec.size() == 2) {
-                    R = W.exec_params(p_query.utf8().get_data(), params_vec[0], params_vec[1]);
-                } else if (params_vec.size() == 3) {
-                    R = W.exec_params(p_query.utf8().get_data(), params_vec[0], params_vec[1], params_vec[2]);
-                } else if (params_vec.size() == 4) {
-                    R = W.exec_params(p_query.utf8().get_data(), params_vec[0], params_vec[1], params_vec[2], params_vec[3]);
-                } else if (params_vec.size() == 5) {
-                    R = W.exec_params(p_query.utf8().get_data(), params_vec[0], params_vec[1], params_vec[2], params_vec[3], params_vec[4]);
-                } else {
-                    UtilityFunctions::print("Error: Too many parameters (max 5 supported)");
-                    return Array();
-                }
+                R = W.exec(p_query.utf8().get_data(), parameters);
             } else {
                 R = W.exec(p_query.utf8().get_data());
             }
-   W.commit();
+            W.commit();
+            } catch (...) {
+                // Resolve the transaction before W's destructor runs. An exec error (e.g. a
+                // type-mismatched query) would otherwise unwind through ~work()'s rollback,
+                // and a throw there calls std::terminate — aborting the whole server. Aborting
+                // here (swallowing any error) makes the destructor a no-op, so the typed
+                // handlers below can report the error and the server keeps running.
+                try { W.abort(); } catch (...) {}
+                throw;
+            }
 
 
-            UtilityFunctions::print("Processing query results...");
-            for (pqxx::row const &row : R) {
+            PG_LOG("Processing query results...");
+            for (auto const &row : R) {
                 Dictionary godot_row;
-                for (pqxx::field const &field : row) {
+                for (auto const &field : row) {
                     godot_row[field.name()] = String(field.c_str());
                 }
                 result_array.append(godot_row);
             }
-            UtilityFunctions::print("Query executed successfully. Rows returned: ", (int)result_array.size());
+            PG_LOG("Query executed successfully. Rows returned: ", (int)result_array.size());
             connection_pool->release(conn);
             return result_array; // Success, exit loop
         } catch (const pqxx::broken_connection &e) {
-            UtilityFunctions::print("Query execution failed (broken connection): ", e.what());
+            PG_LOG("Query execution failed (broken connection): ", e.what());
             // Connection is broken, don't return it to pool
             conn = nullptr;
             if (retries == 0) { // Only retry once
-                UtilityFunctions::print("Attempting to get new connection and retry query...");
+                PG_LOG("Attempting to get new connection and retry query...");
                 continue; // Retry
             } else {
-                UtilityFunctions::print("Failed after retry for query. Giving up.");
+                PG_LOG("Failed after retry for query. Giving up.");
                 return result_array;
             }
         } catch (const std::exception &e) {
-            UtilityFunctions::print("Query execution failed with std::exception: ", e.what());
+            PG_LOG("Query execution failed with std::exception: ", e.what());
             connection_pool->release(conn);
             return result_array; // Other error, no retry
         } catch (...) { // Catch any other unexpected exceptions
-            UtilityFunctions::print("Query execution failed with an unknown exception.");
+            PG_LOG("Query execution failed with an unknown exception.");
             connection_pool->release(conn);
             return result_array;
         }
     }
-    UtilityFunctions::print("Query execution loop finished without returning. This should not happen.");
+    PG_LOG("Query execution loop finished without returning. This should not happen.");
     connection_pool->release(conn);
     return result_array; // Should not be reached if successful or failed after retries
 }
 
 int PostgreAdapter::execute_non_query(const String &p_query, const Array& p_params /*= Array()*/) {
 	int affected_rows = -1;
-	UtilityFunctions::print("execute_non_query called with query: ", p_query);
+	PG_LOG("execute_non_query called with query: ", p_query);
     if (!p_params.is_empty()) {
-        UtilityFunctions::print("execute_non_query called with params: ", p_params);
+        PG_LOG("execute_non_query called with params: ", p_params);
     }
 
     pqxx::connection* conn = connection_pool->acquire();
     if (!conn) {
-        UtilityFunctions::print("Failed to acquire connection from pool.");
+        PG_LOG("Failed to acquire connection from pool.");
         return affected_rows;
     }
 
 	for (int retries = 0; retries < 2; ++retries) { // Allow one retry
-		UtilityFunctions::print("Attempting non-query, retry #", retries);
+		PG_LOG("Attempting non-query, retry #", retries);
 		if (!conn || !conn->is_open()) {
-			UtilityFunctions::print("Connection not open for non-query, will need new connection.");
+			PG_LOG("Connection not open for non-query, will need new connection.");
 			// Return this connection to pool and get a new one
 			if (conn) {
 				connection_pool->release(conn);
 			}
 			conn = connection_pool->acquire();
 			if (!conn) {
-				UtilityFunctions::print("Failed to acquire new connection from pool.");
+				PG_LOG("Failed to acquire new connection from pool.");
 				return -1;
 			}
 		}
@@ -314,9 +323,9 @@ int PostgreAdapter::execute_non_query(const String &p_query, const Array& p_para
 		ERR_FAIL_COND_V_MSG(!conn->is_open(), -1, "PostgreSQL connection is not valid or open before executing non-query.");
 
 		try {
-			UtilityFunctions::print("DEBUG: Before pqxx::work W(*conn);");
+			PG_LOG("DEBUG: Before pqxx::work W(*conn);");
 			pqxx::work W(*conn);
-			UtilityFunctions::print("DEBUG: After pqxx::work W(*conn); Before W.exec();");
+			PG_LOG("DEBUG: After pqxx::work W(*conn); Before W.exec();");
 			         pqxx::result R; // Declare R here
 			         if (p_params.size() > 0) {
 			             std::vector<std::string> params_vec;
@@ -331,7 +340,7 @@ int PostgreAdapter::execute_non_query(const String &p_query, const Array& p_para
 			                 } else if (param.get_type() == Variant::BOOL) {
 			                     params_vec.push_back(param.operator bool() ? "true" : "false");
 			                 } else {
-			                     UtilityFunctions::print("Unsupported parameter type for non-query: ", param.get_type());
+			                     PG_LOG("Unsupported parameter type for non-query: ", param.get_type());
 			                     connection_pool->release(conn);
 			                     return -1;
 			                 }
@@ -348,16 +357,16 @@ int PostgreAdapter::execute_non_query(const String &p_query, const Array& p_para
 			             } else if (params_vec.size() == 5) {
 			                 R = W.exec_params(p_query.utf8().get_data(), params_vec[0], params_vec[1], params_vec[2], params_vec[3], params_vec[4]);
 			             } else {
-			                 UtilityFunctions::print("Error: Too many parameters (max 5 supported)");
+			                 PG_LOG("Error: Too many parameters (max 5 supported)");
 			                 connection_pool->release(conn);
 			                 return -1;
 			             }
 			         } else {
 			             R = W.exec(p_query.utf8().get_data());
 			         }
-			UtilityFunctions::print("DEBUG: After W.exec(); Before W.commit();");
+			PG_LOG("DEBUG: After W.exec(); Before W.commit();");
 			W.commit();
-			UtilityFunctions::print("DEBUG: After W.commit();");
+			PG_LOG("DEBUG: After W.commit();");
 			
 			// Check if this is a DDL statement that doesn't support affected_rows()
 			String query_upper = p_query.to_upper().strip_edges();
@@ -367,47 +376,47 @@ int PostgreAdapter::execute_non_query(const String &p_query, const Array& p_para
 						  query_upper.begins_with("TRUNCATE");
 			
 			if (is_ddl) {
-				UtilityFunctions::print("DEBUG: DDL statement detected, skipping affected_rows()");
+				PG_LOG("DEBUG: DDL statement detected, skipping affected_rows()");
 				affected_rows = 0; // DDL statements executed successfully
 			} else {
-				UtilityFunctions::print("DEBUG: Before R.affected_rows();");
+				PG_LOG("DEBUG: Before R.affected_rows();");
 				try {
 					affected_rows = R.affected_rows();
-					UtilityFunctions::print("DEBUG: After R.affected_rows(); Before final print.");
+					PG_LOG("DEBUG: After R.affected_rows(); Before final print.");
 				} catch (const std::exception &e) {
-					UtilityFunctions::print("DEBUG: Exception caught when calling R.affected_rows(): ", e.what());
+					PG_LOG("DEBUG: Exception caught when calling R.affected_rows(): ", e.what());
 					affected_rows = 0;
 				} catch (...) {
-					UtilityFunctions::print("DEBUG: Unknown exception caught when calling R.affected_rows().");
+					PG_LOG("DEBUG: Unknown exception caught when calling R.affected_rows().");
 					affected_rows = 0;
 				}
 			}
-			UtilityFunctions::print("Non-query executed successfully. Affected rows: ", affected_rows);
-			UtilityFunctions::print("DEBUG: Before returning affected_rows.");
+			PG_LOG("Non-query executed successfully. Affected rows: ", affected_rows);
+			PG_LOG("DEBUG: Before returning affected_rows.");
 			         connection_pool->release(conn);
 			return affected_rows; // Success, exit loop
 		} catch (const pqxx::broken_connection &e) {
-			UtilityFunctions::print("Non-query execution failed (broken connection): ", e.what());
+			PG_LOG("Non-query execution failed (broken connection): ", e.what());
 			// Connection is broken, don't return it to pool
 			conn = nullptr;
 			if (retries == 0) { // Only retry once
-				UtilityFunctions::print("Attempting to get new connection and retry non-query...");
+				PG_LOG("Attempting to get new connection and retry non-query...");
 				continue; // Retry
 			} else {
-				UtilityFunctions::print("Failed after retry for non-query. Giving up.");
+				PG_LOG("Failed after retry for non-query. Giving up.");
 				return -1;
 			}
 		} catch (const std::exception &e) {
-			UtilityFunctions::print("Non-query execution failed with std::exception: ", e.what());
+			PG_LOG("Non-query execution failed with std::exception: ", e.what());
             connection_pool->release(conn);
 			return -1; // Other error, no retry
 		} catch (...) { // Catch any other unexpected exceptions
-			UtilityFunctions::print("Non-query execution failed with an unknown exception.");
+			PG_LOG("Non-query execution failed with an unknown exception.");
             connection_pool->release(conn);
 			return -1;
 		}
 	}
-	UtilityFunctions::print("Non-query execution loop finished without returning. This should not happen.");
+	PG_LOG("Non-query execution loop finished without returning. This should not happen.");
     connection_pool->release(conn);
 	return affected_rows; // Should not be reached if successful or failed after retries
 }
@@ -419,19 +428,19 @@ String PostgreAdapter::_to_string() const {
 // Transaction support methods
 bool PostgreAdapter::begin_transaction() {
 	if (in_transaction) {
-		UtilityFunctions::print("Transaction already in progress");
+		PG_LOG("Transaction already in progress");
 		return false;
 	}
 	
 	if (!connection_pool) {
-		UtilityFunctions::print("Connection pool not initialized");
+		PG_LOG("Connection pool not initialized");
 		emit_signal("transaction_failed", "Connection pool not initialized");
 		return false;
 	}
 	
 	transaction_connection = connection_pool->acquire();
 	if (!transaction_connection || !transaction_connection->is_open()) {
-		UtilityFunctions::print("Failed to acquire connection for transaction");
+		PG_LOG("Failed to acquire connection for transaction");
 		emit_signal("transaction_failed", "Failed to acquire connection");
 		return false;
 	}
@@ -439,11 +448,11 @@ bool PostgreAdapter::begin_transaction() {
 	try {
 		current_transaction = new pqxx::work(*transaction_connection);
 		in_transaction = true;
-		UtilityFunctions::print("Transaction started successfully");
+		PG_LOG("Transaction started successfully");
 		emit_signal("transaction_started");
 		return true;
 	} catch (const std::exception &e) {
-		UtilityFunctions::print("Failed to start transaction: ", e.what());
+		PG_LOG("Failed to start transaction: ", e.what());
 		connection_pool->release(transaction_connection);
 		transaction_connection = nullptr;
 		emit_signal("transaction_failed", String(e.what()));
@@ -453,7 +462,7 @@ bool PostgreAdapter::begin_transaction() {
 
 bool PostgreAdapter::commit_transaction() {
 	if (!in_transaction || !current_transaction) {
-		UtilityFunctions::print("No active transaction to commit");
+		PG_LOG("No active transaction to commit");
 		emit_signal("transaction_failed", "No active transaction");
 		return false;
 	}
@@ -467,11 +476,11 @@ bool PostgreAdapter::commit_transaction() {
 		transaction_connection = nullptr;
 		
 		in_transaction = false;
-		UtilityFunctions::print("Transaction committed successfully");
+		PG_LOG("Transaction committed successfully");
 		emit_signal("transaction_committed");
 		return true;
 	} catch (const std::exception &e) {
-		UtilityFunctions::print("Failed to commit transaction: ", e.what());
+		PG_LOG("Failed to commit transaction: ", e.what());
 		// Clean up failed transaction
 		rollback_transaction();
 		emit_signal("transaction_failed", String(e.what()));
@@ -481,7 +490,7 @@ bool PostgreAdapter::commit_transaction() {
 
 bool PostgreAdapter::rollback_transaction() {
 	if (!in_transaction || !current_transaction) {
-		UtilityFunctions::print("No active transaction to rollback");
+		PG_LOG("No active transaction to rollback");
 		return false;
 	}
 	
@@ -494,11 +503,11 @@ bool PostgreAdapter::rollback_transaction() {
 		transaction_connection = nullptr;
 		
 		in_transaction = false;
-		UtilityFunctions::print("Transaction rolled back successfully");
+		PG_LOG("Transaction rolled back successfully");
 		emit_signal("transaction_rolled_back");
 		return true;
 	} catch (const std::exception &e) {
-		UtilityFunctions::print("Error during rollback: ", e.what());
+		PG_LOG("Error during rollback: ", e.what());
 		// Force cleanup even on error
 		delete current_transaction;
 		current_transaction = nullptr;
@@ -516,7 +525,7 @@ Array PostgreAdapter::execute_query_in_transaction(const String &p_query, const 
 	Array result_array;
 	
 	if (!in_transaction || !current_transaction) {
-		UtilityFunctions::print("No active transaction");
+		PG_LOG("No active transaction");
 		emit_signal("query_failed", p_query, "No active transaction");
 		return result_array;
 	}
@@ -559,7 +568,7 @@ Array PostgreAdapter::execute_query_in_transaction(const String &p_query, const 
 			} else if (params_vec.size() == 5) {
 				R = current_transaction->exec_params(p_query.utf8().get_data(), params_vec[0], params_vec[1], params_vec[2], params_vec[3], params_vec[4]);
 			} else {
-				UtilityFunctions::print("Error: Too many parameters (max 5 supported)");
+				PG_LOG("Error: Too many parameters (max 5 supported)");
 				return Array();
 			}
 		} else {
@@ -567,19 +576,19 @@ Array PostgreAdapter::execute_query_in_transaction(const String &p_query, const 
 		}
 		
 		// Process results
-		for (pqxx::row const &row : R) {
+		for (auto const &row : R) {
 			Dictionary godot_row;
-			for (pqxx::field const &field : row) {
+			for (auto const &field : row) {
 				godot_row[field.name()] = String(field.c_str());
 			}
 			result_array.append(godot_row);
 		}
 		
-		UtilityFunctions::print("Query in transaction executed successfully. Rows returned: ", (int)result_array.size());
+		PG_LOG("Query in transaction executed successfully. Rows returned: ", (int)result_array.size());
 		return result_array;
 		
 	} catch (const std::exception &e) {
-		UtilityFunctions::print("Query in transaction failed: ", e.what());
+		PG_LOG("Query in transaction failed: ", e.what());
 		emit_signal("query_failed", p_query, String(e.what()));
 		return result_array;
 	}
@@ -587,7 +596,7 @@ Array PostgreAdapter::execute_query_in_transaction(const String &p_query, const 
 
 int PostgreAdapter::execute_non_query_in_transaction(const String &p_query, const Array& p_params) {
 	if (!in_transaction || !current_transaction) {
-		UtilityFunctions::print("No active transaction");
+		PG_LOG("No active transaction");
 		emit_signal("non_query_failed", p_query, "No active transaction");
 		return -1;
 	}
@@ -630,7 +639,7 @@ int PostgreAdapter::execute_non_query_in_transaction(const String &p_query, cons
 			} else if (params_vec.size() == 5) {
 				R = current_transaction->exec_params(p_query.utf8().get_data(), params_vec[0], params_vec[1], params_vec[2], params_vec[3], params_vec[4]);
 			} else {
-				UtilityFunctions::print("Error: Too many parameters (max 5 supported)");
+				PG_LOG("Error: Too many parameters (max 5 supported)");
 				return -1;
 			}
 		} else {
@@ -645,11 +654,11 @@ int PostgreAdapter::execute_non_query_in_transaction(const String &p_query, cons
 					  query_upper.begins_with("TRUNCATE");
 		
 		int affected_rows = is_ddl ? 0 : R.affected_rows();
-		UtilityFunctions::print("Non-query in transaction executed successfully. Affected rows: ", affected_rows);
+		PG_LOG("Non-query in transaction executed successfully. Affected rows: ", affected_rows);
 		return affected_rows;
 		
 	} catch (const std::exception &e) {
-		UtilityFunctions::print("Non-query in transaction failed: ", e.what());
+		PG_LOG("Non-query in transaction failed: ", e.what());
 		emit_signal("non_query_failed", p_query, String(e.what()));
 		return -1;
 	}

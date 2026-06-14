@@ -1,6 +1,17 @@
 #include <godot_cpp/variant/string.hpp>
 #include "connection_pool.h"
 #include <godot_cpp/variant/utility_functions.hpp>
+// Plugin debug logging — silenced by default (was spamming every query/SQL to
+// the console). Flip PG_VERBOSE to 1 to restore it.
+#ifndef PG_LOG
+#define PG_VERBOSE 0
+#if PG_VERBOSE
+#define PG_LOG(...) UtilityFunctions::print(__VA_ARGS__)
+#else
+#define PG_LOG(...) ((void)0)
+#endif
+#endif
+
 
 namespace godot {
 
@@ -8,22 +19,22 @@ ConnectionPool::ConnectionPool(const String& p_connection_string, int p_pool_siz
     connection_string(p_connection_string),
     pool_size(p_pool_size) {
 
-    UtilityFunctions::print("Initializing connection pool with size: ", pool_size);
+    PG_LOG("Initializing connection pool with size: ", pool_size);
     for (int i = 0; i < pool_size; ++i) {
         try {
             pqxx::connection* conn = new pqxx::connection(connection_string.utf8().get_data());
             if (conn->is_open()) {
                 connections.push(conn);
-                UtilityFunctions::print("Connection created and added to pool.");
+                PG_LOG("Connection created and added to pool.");
             } else {
-                UtilityFunctions::print("Failed to create connection.");
+                PG_LOG("Failed to create connection.");
                 delete conn;
             }
         } catch (const std::exception& e) {
-            UtilityFunctions::print("Exception creating connection: ", e.what());
+            PG_LOG("Exception creating connection: ", e.what());
         }
     }
-    UtilityFunctions::print("Connection pool initialized.");
+    PG_LOG("Connection pool initialized.");
 }
 
 ConnectionPool::~ConnectionPool() {
@@ -38,19 +49,19 @@ pqxx::connection* ConnectionPool::acquire() {
     }
     pqxx::connection* conn = connections.front();
     connections.pop();
-    UtilityFunctions::print("Connection acquired from pool. Pool size: ", (int)connections.size());
+    PG_LOG("Connection acquired from pool. Pool size: ", (int)connections.size());
     return conn;
 }
 
 void ConnectionPool::release(pqxx::connection* connection) {
     std::lock_guard<std::mutex> lock(mutex);
     connections.push(connection);
-    UtilityFunctions::print("Connection released to pool. Pool size: ", (int)connections.size());
+    PG_LOG("Connection released to pool. Pool size: ", (int)connections.size());
     condition.notify_one();
 }
 
 void ConnectionPool::shutdown() {
-    UtilityFunctions::print("Shutting down connection pool.");
+    PG_LOG("Shutting down connection pool.");
     shutting_down = true;
     condition.notify_all();
     std::lock_guard<std::mutex> lock(mutex);
@@ -58,11 +69,11 @@ void ConnectionPool::shutdown() {
         pqxx::connection* conn = connections.front();
         connections.pop();
         if (conn) {
-            UtilityFunctions::print("Deleting connection.");
+            PG_LOG("Deleting connection.");
             delete conn;
         }
     }
-    UtilityFunctions::print("Connection pool shut down.");
+    PG_LOG("Connection pool shut down.");
 }
 
 }

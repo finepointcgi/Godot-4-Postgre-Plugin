@@ -137,12 +137,22 @@ env.Append(CPPPATH=["src/"])
 sources = Glob("src/*.cpp")
 
 # Enable C++ exceptions
+# libpqxx 8.x requires C++20 (std::chrono::year_month_day, std::source_location).
+# godot-cpp forces -std=c++17; append C++20 so the later flag wins.
 if env["platform"] == "windows":
     # MSVC uses /EHsc for exception handling
-    env.Append(CXXFLAGS=['/EHsc'])
+    env.Append(CXXFLAGS=['/EHsc', '/std:c++20'])
 else:
     # GCC/Clang use -fexceptions
-    env.Append(CXXFLAGS=['-fexceptions'])
+    env.Append(CXXFLAGS=['-fexceptions', '-std=c++20'])
+
+# godot-cpp statically links libstdc++/libgcc (its tools/linux.py), giving the plugin its OWN
+# copy of the C++ exception runtime. Exceptions thrown by the SHARED libpqxx then can't be caught
+# here — a query error terminates the whole process instead of throwing. Drop the static flags so
+# the plugin and libpqxx share one unwinder and SQL errors surface as catchable exceptions.
+if env["platform"] == "linux":
+    env["LINKFLAGS"] = [f for f in env["LINKFLAGS"]
+                        if str(f) not in ("-static-libstdc++", "-static-libgcc")]
 
 if env["platform"] == "macos":
     # Create framework structure for macOS
